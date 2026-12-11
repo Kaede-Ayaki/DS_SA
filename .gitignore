@@ -3,3 +3,13 @@ lib/
 .artifacts/
 .env
 coverage/
+
+# Local runtime: state database, worker shims, gh credentials, checkouts.
+.state/
+.state.lock/
+.gh-config/
+bin/
+repos/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

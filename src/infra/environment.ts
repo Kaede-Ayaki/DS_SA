@@ -20,7 +20,9 @@ export const workerBin = (stateDir: string): string => join(stateDir, 'worker-bi
 export const workerGitConfig = (stateDir: string): string => join(stateDir, 'worker-gitconfig')
 const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`
 const gitQuote = (value: string): string => `"${value.replace(/[\\"]/g, char => `\\${char}`)}"`
-export const credentialHelper = (cli: string): string => `!${shellQuote(cli)} auth git-credential`
+// Git for Windows 通过内置 sh 执行 !credential.helper，路径统一转为正斜杠避免反斜杠被转义
+export const credentialHelper = (cli: string): string =>
+  `!${shellQuote(process.platform === 'win32' ? cli.replaceAll('\\', '/') : cli)} auth git-credential`
 
 export function sameDirectory(a: string, b: string): boolean {
   const real = (path: string): string => { try { return realpathSync(path) } catch { return resolve(path) } }
@@ -60,7 +62,7 @@ export function agentVariables(stateDir: string): Record<string, string | undefi
 /** True when a regular file starts with the dsh-superagent marker in its first two lines; a symbolic link, directory, or other non-regular file never counts as written by dsh-superagent. */
 async function written(file: string): Promise<boolean> {
   if (!(await lstat(file)).isFile()) return false
-  const head = (await readFile(file, 'utf8')).split('\n', 2)
+  const head = (await readFile(file, 'utf8')).split(/\r?\n/, 2).map(line => line.replace(/^REM\s+/i, '').trim())
   return [MARKER, ...LEGACY_MARKERS].some(marker => head.includes(marker))
 }
 async function own(file: string, text: string, mode = 0o644): Promise<void> {
@@ -84,19 +86,34 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   for (const name of before) { const file = join(dir, name); if (!await written(file)) throw new SetupError('foreignFile', { file }) }
   // Workers may be running concurrently: write each shim to a temp file and atomically rename it so no command ever resolves past the shim directory.
   const kept = new Set<string>()
+  const isWin = process.platform === 'win32'
   const shim = async (name: string, body: string): Promise<void> => {
-    const temporary = join(dir, `.${name}.${process.pid}.tmp`)
-    await writeFile(temporary, `#!/bin/sh\n${MARKER}\n${body}\n`, { mode: 0o755 })
-    await rename(temporary, join(dir, name))
-    kept.add(name)
+    const fileName = isWin ? `${name}.cmd` : name
+    const temporary = join(dir, `.${fileName}.${process.pid}.tmp`)
+    const content = isWin
+      ? `@echo off\r\nREM ${MARKER}\r\n${body}\r\n`
+      : `#!/bin/sh\n${MARKER}\n${body}\n`
+    await writeFile(temporary, content, { mode: 0o755 })
+    await rename(temporary, join(dir, fileName))
+    kept.add(fileName)
   }
   const withoutShims = [
     `self=${shellQuote(dir)}`, 'rest=', 'IFS=:', 'set -f',
     'for entry in $PATH; do [ "$entry" = "$self" ] || rest="${rest:+$rest:}$entry"; done',
     'set +f', 'unset IFS', 'PATH=$rest', 'export PATH',
   ].join('\n')
-  const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
-  const fail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
+  const run = (program: string): string => isWin
+    ? [
+        'setlocal',
+        `set "PATH=%PATH:${dir};=%"`,
+        `set "PATH=%PATH:;${dir}=%"`,
+        `"${program}" %*`,
+        'exit /b %ERRORLEVEL%',
+      ].join('\r\n')
+    : `${withoutShims}\nexec ${shellQuote(program)} "$@"`
+  const fail = (message: string): string => isWin
+    ? `echo ${message.replace(/[&|<>^%]/g, '^$&')} 1>&2\r\nexit /b 1`
+    : `echo ${shellQuote(message)} >&2\nexit 1`
   await shim('gh', run(github.cli))
   await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
@@ -139,7 +156,10 @@ export async function verifyEnvironment(deployment: Pick<Deployment, 'github' | 
   const { github, stateDir } = deployment
   // `-z` separates fields with NUL and never quotes paths.
   const helpers = (await runAsWorker(subprocess, ['git', 'config', '-z', '--show-origin', '--get-all', 'credential.https://github.com.helper'], stateDir, AbortSignal.any([signal, AbortSignal.timeout(60_000)])).catch(() => '')).split('\0')
-  if (helpers.join('\0') !== [`file:${workerGitConfig(stateDir)}`, credentialHelper(github.cli), ''].join('\0')) throw new SetupError('gitTooOld')
+  const norm = (value: string): string => process.platform === 'win32' ? value.replaceAll('\\', '/').toLowerCase() : value
+  const actual = helpers.length >= 2 ? [norm(helpers[0]!), helpers[1]!, ...helpers.slice(2)] : helpers
+  const expected = [norm(`file:${workerGitConfig(stateDir)}`), credentialHelper(github.cli), '']
+  if (actual.join('\0') !== expected.join('\0')) throw new SetupError('gitTooOld')
 }
 
 /**
